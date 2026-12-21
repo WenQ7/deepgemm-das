@@ -1,4 +1,4 @@
-"""Graph replay regression for V4.1 decode with fixed expert placement.
+"""Graph replay regression for V4.1 and Step5 decode with fixed expert placement.
 
 Run one shape, capacity and route per process group, for example
 
@@ -6,6 +6,11 @@ Run one shape, capacity and route per process group, for example
     MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1 DG_MAX_TOKENS=4096 \
     DG_TOKEN_COUNTS=0,1,16,31,32,33,96,256 DG_HOT_MULT=2 \
     python3 test_mega_moe_decode_interleaved.py 6 --experts-per-rank 67
+
+For Step5 use topk 8, 44 local experts and uncompressed FP8 weights:
+    MEGAMOE_W8A8_DECODE_OPT_ENABLE=1 MEGAMOE_W8A8_DECODE_INTERLEAVE=1 \
+    DG_TOKEN_COUNTS=0,1,16,31,32,33,64,128 DG_MAX_TOKENS=128 \
+    python3 test_mega_moe_decode_interleaved.py 8
 
 Unset COMPACT_CARRIER to test full-byte packing. The ordinary pair32 result
 is the bitwise oracle. Add --grouped to exercise exact per-fragment tables.
@@ -38,7 +43,7 @@ def _grouped_weights(w):
         expert.view(n, -1, 16).copy_(lut[groups, (codes & 7).long()] | ((codes & 8) << 4))
 
 
-def _packed_weights(experts, rank, compact, grouped):
+def _packed_weights(experts, rank, compact, grouped, hidden, intermediate):
     from deepgemm.group_gemm_weight_pack import pack_fp8_weight_pair32
     from deepgemm.mega import compact_fp8_decode_weights, transform_weights_for_mega_moe
     from deepgemm.mega.mega_moe import _decode_payload
@@ -48,9 +53,13 @@ def _packed_weights(experts, rank, compact, grouped):
     codes = [i for i in range(256) if i & 0x47 in (0, 0x41, 0x42, 0x46)]
     lut = torch.tensor(codes, device=device, dtype=torch.uint8)
     tensors, scales = [], []
-    for n, k in ((4608, 5120), (5120, 2304)):
+    for n, k in ((2 * intermediate, hidden), (hidden, intermediate)):
         w = torch.empty((experts, n, k), device=device, dtype=torch.uint8)
-        if grouped:
+        if hidden == 4096:
+            # Exercise ordinary FP8 bytes outside the compression tables.
+            for expert in w:
+                expert.copy_(torch.randn((n, k), device=device).to(torch.float8_e4m3fn).view(torch.uint8))
+        elif grouped:
             _grouped_weights(w)
         else:
             for expert in w:
@@ -81,6 +90,11 @@ def _packed_weights(experts, rank, compact, grouped):
         else:
             raise AssertionError("a partial packed storage alias was accepted")
         aliases.append(alias)
+
+    if hidden == 4096:
+        # Full-byte payloads must survive explicit compaction attempts.
+        assert all(a is b for a, b in zip(compact_fp8_decode_weights(*aliases), aliases))
+        return [tuple(zip(weights, scales)) for weights in (plain, aliases)]
 
     direct = compact_fp8_decode_weights(*plain)
     assert all(w.shape[-4:] == (*tag, 16, 12) for w in direct)
@@ -182,18 +196,19 @@ def _worker(rank, topk, counts, capacity, experts, grouped):
     torch.cuda.set_device(rank)
     torch.manual_seed(int(os.getenv("DG_SEED", "20261208")) + rank)
     dist.init_process_group("nccl", rank=rank, world_size=len(counts))
+    hidden, intermediate = (4096, 1536) if topk == 8 else (5120, 2304)
     buf = mega.get_symm_buffer_for_mega_moe(
-        dist.group.WORLD, experts * len(counts), capacity, topk, 5120, 2304)
+        dist.group.WORLD, experts * len(counts), capacity, topk, hidden, intermediate)
     assert buf.decode
-    layouts = _packed_weights(experts, rank, os.getenv("MEGAMOE_W8A8_DECODE_COMPACT_CARRIER") == "1", grouped)
-    x = torch.randn((counts[rank], 5120), device=rank, dtype=torch.bfloat16)
+    layouts = _packed_weights(experts, rank, os.getenv("MEGAMOE_W8A8_DECODE_COMPACT_CARRIER") == "1", grouped, hidden, intermediate)
+    x = torch.randn((counts[rank], hidden), device=rank, dtype=torch.bfloat16)
     ids, weights = _routes(rank, counts, topk, experts)
     outputs = [torch.empty_like(x) for _ in layouts]
 
     def run():
         for (l1, l2), y in zip(layouts, outputs):
             mega.mega_moe_preprocess(x, ids, weights, buf, x.size(0))
-            mega.fp8_mega_moe(y, l1, l2, buf, activation_clamp=10.0, fast_math=True)
+            mega.fp8_mega_moe(y, l1, l2, buf, activation_clamp=7.0 if topk == 8 else 10.0, fast_math=True)
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -234,13 +249,16 @@ def _worker(rank, topk, counts, capacity, experts, grouped):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("topk", type=int, choices=(3, 6))
+    parser.add_argument("topk", type=int, choices=(3, 6, 8))
     parser.add_argument("--experts-per-rank", type=int, help="defaults to the EPLB topology")
     parser.add_argument("--grouped", action="store_true", help="generate weights with exact local FP8 tables")
     args = parser.parse_args()
     experts = args.experts_per_rank
     if experts is None:
-        experts = 52 if args.topk == 6 else 20
+        experts = {3: 20, 6: 52, 8: 44}[args.topk]
+    if args.topk == 8 and (experts != 44 or args.grouped or
+                           os.getenv("MEGAMOE_W8A8_DECODE_COMPACT_CARRIER") == "1"):
+        parser.error("Step5 interleaving requires 44 local experts and full-byte FP8 weights")
     if not args.topk <= experts <= 256:
         parser.error("this routing fixture needs topk to 256 experts per rank")
     if args.grouped and os.getenv("MEGAMOE_W8A8_DECODE_GROUPED") == "0":

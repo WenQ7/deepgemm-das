@@ -41,9 +41,12 @@ constexpr RawGrid small_raw_grid(uint32_t topk, uint32_t cus) {
 // and both GEMMs use exactly the same permutation.
 template <int N, bool Compact, int StaticExperts = 0>
 struct InterleavedLayout {
-    static_assert(N == 4608 || N == 5120);
+    static_assert(N == 4608 || N == 5120 || N == 3072 || N == 4096);
     static constexpr int panels = N / 32;
-    static constexpr int stages = (N == 4608 ? 5120 : 2304) / 128;
+    static constexpr bool gate_up = N == 4608 || N == 3072;
+    static constexpr int hidden = N == 3072 || N == 4096 ? 4096 : 5120;
+    static constexpr int intermediate = hidden == 4096 ? 1536 : 2304;
+    static constexpr int stages = (gate_up ? hidden : intermediate) / 128;
     static constexpr int slab = 256;
     static constexpr int planes = Compact ? 3 : 4;
     // One descriptor addresses a whole number of slabs, even for matrices
@@ -58,13 +61,13 @@ struct InterleavedLayout {
     // so the last plane fits in the original storage without padding.
     __host__ __device__ static constexpr int plane_width(int experts) {
         constexpr int packets = panels * stages;
-        constexpr int narrow = packets & -packets;
+        constexpr int narrow = packets % full_width == 0 ? full_width : (packets & -packets);
         static_assert(narrow >= 16 && narrow <= full_width);
         return (StaticExperts ? StaticExperts : experts) * packets % full_width == 0 ? full_width : narrow;
     }
 
     __device__ static int first(int experts, int expert, int stage, int panel) {
-        if constexpr (N == 4608) {
+        if constexpr (gate_up) {
             // G1 reads two gate panels and the matching up panels per group.
             constexpr int half = panels / 2;
             panel = (panel % half / 2) * 4 + (panel / half) * 2 + panel % 2;

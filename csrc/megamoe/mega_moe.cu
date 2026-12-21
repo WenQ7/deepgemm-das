@@ -182,12 +182,14 @@ static torch::Tensor pack_interleaved_decode(const torch::Tensor& weight, bool c
                 weight.is_contiguous() && weight.dim() == 7 &&
                 weight.size(0) > 0 && weight.size(0) <= kMaxExpertsPerRank &&
                 ((weight.size(1) == 80 && weight.size(2) == 144) ||
-                 (weight.size(1) == 36 && weight.size(2) == 160)) &&
+                 (weight.size(1) == 36 && weight.size(2) == 160) ||
+                 (!compact && weight.size(0) == 44 && weight.size(1) == 64 && weight.size(2) == 96) ||
+                 (!compact && weight.size(0) == 44 && weight.size(1) == 24 && weight.size(2) == 128)) &&
                 ((weight.size(3) == 2 && weight.size(4) == 4) ||
                  (weight.size(3) == 4 && weight.size(4) == 2)) &&
                 weight.size(5) == 16 && weight.size(6) == 16 &&
                 reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0,
-                "Interleaved decode requires aligned V4.1 FP8 pair32 weights");
+                "Interleaved decode requires supported aligned FP8 pair32 weights");
     const bool interleaved = weight.size(3) == 4;
     if (!compact && interleaved) return weight;
     const c10::cuda::CUDAGuard guard(weight.device());
@@ -210,7 +212,9 @@ static torch::Tensor pack_interleaved_decode(const torch::Tensor& weight, bool c
         if (compact) launch(n, std::true_type{});
         else launch(n, std::false_type{});
     };
-    if (weight.size(2) == 144) pack(std::integral_constant<int, 4608>{});
+    if (weight.size(2) == 96) launch(std::integral_constant<int, 3072>{}, std::false_type{});
+    else if (weight.size(2) == 128) launch(std::integral_constant<int, 4096>{}, std::false_type{});
+    else if (weight.size(2) == 144) pack(std::integral_constant<int, 4608>{});
     else pack(std::integral_constant<int, 5120>{});
     const auto status = hipGetLastError();
     TORCH_CHECK(status == hipSuccess, "Interleaved FP8 packing failed: ", hipGetErrorString(status));
@@ -853,9 +857,11 @@ static void fp8_mega_moe_launch(
     const bool pair32_weights = l1_dim == 7 && !adjacent_gate_up;
     const bool grouped = pair32_weights && (l1_sizes[3] == 8 || l1_sizes[3] == 1);
     const bool interleaved = pair32_weights && (l1_sizes[3] == 4 || grouped);
-    TORCH_CHECK(!interleaved || (!is_int8 && hidden == 5120 &&
+    const bool step5_interleaved = interleaved && !grouped && !is_int8 && hidden == 4096 &&
+        num_topk == 8 && num_experts_per_rank == 44 && l1_sizes[6] == 16;
+    TORCH_CHECK(!interleaved || step5_interleaved || (!is_int8 && hidden == 5120 &&
                 num_experts_per_rank > 0 && num_experts_per_rank <= kMaxExpertsPerRank),
-                "Interleaved pair32 requires V4.1 FP8 weights");
+                "Unsupported interleaved FP8 pair32 shape");
     const bool palette_l1 = pair32_weights && l1_sizes[6] == 12;
     const bool palette_l2 = l2_dim == 7 && l2_sizes[6] == 12;
     TORCH_CHECK(palette_l1 == palette_l2 && (!palette_l1 || !is_int8),
@@ -930,8 +936,8 @@ static void fp8_mega_moe_launch(
     // tell a pair32 tensor from a w6 one (same numel), so the leading dims are
     // validated here; a wrong layout would silently produce garbage otherwise.
     if (pair32_weights) {
-        TORCH_CHECK(!interleaved || intermediate_hidden == 2304,
-                    "Interleaved pair32 requires V4.1 intermediate size 2304");
+        TORCH_CHECK(!interleaved || intermediate_hidden == (step5_interleaved ? 1536 : 2304),
+                    "Invalid intermediate size for interleaved pair32");
         const int layout = grouped ? l1_sizes[3] : (interleaved ? 4 : 2);
         auto check_pair32 = [palette_l1, interleaved, grouped, layout](const torch::Tensor& w, const char* tag,
                                int64_t experts, int64_t n, int64_t k) {
@@ -2084,6 +2090,12 @@ static void fp8_mega_moe_launch(
                         decode_kernel = tail32::mega_moe_fp8_kernel_decode_tail32< \
                             TOPK_, H_, IH_, EPR_, NR_, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, INT8_, true>; \
                     } \
+                } \
+            } \
+            if constexpr ((H_) == 4096 && (IH_) == 1536 && (TOPK_) == 8 && !(INT8_)) { \
+                if (step5_interleaved) { \
+                    decode_kernel = tail32::mega_moe_fp8_kernel_decode_tail32< \
+                        TOPK_, H_, IH_, EPR_, NR_, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, false, false, true>; \
                 } \
             } \
             if constexpr ((H_) == 5120 && (IH_) == 2304 && !(INT8_)) { \

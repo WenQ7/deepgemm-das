@@ -142,7 +142,7 @@ def _require_fabric_support() -> None:
 #                              were already packed for the selected one.
 #   DG_MEGA_DECODE_VARIANT     "phased" reproduces the Step5 baseline schedule
 #   MEGAMOE_W8A8_DECODE_INTERLEAVE=1
-#                              interleave V4.1 weights at load time.
+#                              interleave fixed-placement FP8 weights at load time.
 #                              Requires fixed expert placement.
 #   MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1
 #                              store compact FP8 payloads in shape-preserving
@@ -1044,9 +1044,12 @@ def transform_weights_for_mega_moe(
     singleton layout tag. L2 uses ordinary w6.
 
     Setting ``MEGAMOE_W8A8_DECODE_INTERLEAVE=1`` before import
-    interleaves V4.1 weights across experts for any supported local expert
-    count. This requires fixed placement after packing.
-    Do not swap individual experts after packing. By default the encoder
+    interleaves weights across experts. This requires fixed placement after
+    packing. Do not swap individual experts after packing. For Step5 FP8
+    (H4096, IH1536, 44 local experts) this selects the full-byte layout
+    only, with COMPACT_CARRIER disabled. No FP8 table is needed.
+
+    For V4.1 with any supported local expert count, the encoder
     checks both matrices for exact local FP8 tables. Matching layers use
     [E, K/64, N/32, 8, 1, 16, 16] or [E, K/64, N/32, 1, 8, 16, 16]
     (outside the six-bit palette). The forward pass reads only the first
@@ -1208,7 +1211,14 @@ def transform_weights_for_mega_moe(
         pack = pack_i8_weight_pair32 if is_int8 else pack_fp8_weight_pair32
         l1_packed = pack(l1_weights.contiguous().clone())
         l2_packed = pack(l2_weights.contiguous().clone())
-        interleave_raw = fp8_weights and _DECODE_INTERLEAVE and _can_interleave_decode(l1_packed, l2_packed)
+        # The Step5 layout uses all eight bits. Leave the existing compact
+        # and grouped encoders unchanged, including their fallback behavior.
+        interleave_raw = fp8_weights and _DECODE_INTERLEAVE and (
+            _can_interleave_decode(l1_packed, l2_packed)
+            or (not _DECODE_COMPACT_CARRIER
+                and l1_packed.shape == (44, 64, 96, 2, 4, 16, 16)
+                and l2_packed.shape == (44, 24, 128, 2, 4, 16, 16))
+        )
         if _DECODE_COMPACT_CARRIER and not is_int8:
             compact_l1, compact_l2 = _compact_pair32(l1_packed, l2_packed, interleave_raw)
             if compact_l1 is not l1_packed:
